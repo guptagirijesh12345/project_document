@@ -1,7 +1,87 @@
+Stripe Payment Integration – Laravel (Full Code)
+Payment Element + Webhook. Saara code ek jagah, file-by-file.
+
+
+1. Install
+composer require stripe/stripe-php
+php artisan make:model Order -m
+
+
+2. .env
+STRIPE_KEY=pk_test_xxx
+STRIPE_SECRET=sk_test_xxx
+STRIPE_WEBHOOK_SECRET=whsec_xxx
+
+
+3. config/services.php (return array me add karo)
+'stripe' => [
+    'key'            => env('STRIPE_KEY'),
+    'secret'         => env('STRIPE_SECRET'),
+    'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+],
+
+
+4. bootstrap/app.php (Laravel 11+, CSRF exception)
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->validateCsrfTokens(except: [
+        'stripe/webhook',
+    ]);
+})
+
+
+Laravel 10 ya purana: app/Http/Middleware/VerifyCsrfToken.php me protected $except = ['stripe/webhook'];
+
+
+
+5. Migration (database/migrations/xxxx_create_orders_table.php)
+
+public function up(): void
+{
+    Schema::create('orders', function (Blueprint $table) {
+        $table->id();
+        $table->foreignId('user_id')->nullable()->constrained()->nullOnDelete();
+        $table->json('items');
+        $table->unsignedInteger('amount');            // paise
+        $table->string('currency', 3)->default('inr');
+        $table->string('status')->default('pending'); // pending | paid | failed
+        $table->string('payment_intent_id')->nullable()->unique();
+        $table->timestamps();
+    });
+}
+
+
+php artisan migrate
+
+
+
+6. app/Models/Order.php
+
+
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Order extends Model
+{
+    protected $fillable = [
+        'user_id', 'items', 'amount', 'currency', 'status', 'payment_intent_id',
+    ];
+
+    protected $casts = ['items' => 'array'];
+}
+
+
+
+
+7. app/Http/Controllers/CheckoutController.php
+
 <?php
 
 namespace App\Http\Controllers;
 
+use App\Models\Order;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Stripe\Exception\SignatureVerificationException;
@@ -39,22 +119,40 @@ class CheckoutController extends Controller
             'items.*.id' => ['required', 'string', 'in:' . implode(',', array_keys($this->catalog))],
         ]);
 
-        $amount = collect($data['items'])
-            ->sum(fn ($i) => $this->catalog[$i['id']]['amount']);
+        // Duplicate ids hatao taaki amount double na ho
+        $ids    = collect($data['items'])->pluck('id')->unique()->values();
+        $amount = $ids->sum(fn ($id) => $this->catalog[$id]['amount']);
+
+        $order = Order::create([
+            'user_id'  => optional($request->user())->id,
+            'items'    => $ids->all(),
+            'amount'   => $amount,
+            'currency' => $this->currency,
+            'status'   => 'pending',
+        ]);
 
         $stripe = new StripeClient(config('services.stripe.secret'));
 
         $intent = $stripe->paymentIntents->create([
-            'amount'   => $amount,
-            'currency' => $this->currency,
+            'amount'      => $amount,
+            'currency'    => $this->currency,
+            'description' => 'Order #' . $order->id,
             'automatic_payment_methods' => ['enabled' => true],
-            'metadata' => [
-                'user_id' => optional($request->user())->id,
-                'items'   => collect($data['items'])->pluck('id')->implode(','),
+            'metadata'    => [
+                'order_id' => $order->id,
+                'user_id'  => optional($request->user())->id,
+                'items'    => $ids->implode(','),
             ],
-        ]);
+        ], ['idempotency_key' => 'order-' . $order->id]);
+
+        $order->update(['payment_intent_id' => $intent->id]);
 
         return response()->json(['clientSecret' => $intent->client_secret]);
+    }
+
+    public function success()
+    {
+        return view('checkout-success');
     }
 
     // Order ko "paid" yahin mark karo, browser redirect pe nahi.
@@ -73,11 +171,17 @@ class CheckoutController extends Controller
         switch ($event->type) {
             case 'payment_intent.succeeded':
                 $intent = $event->data->object;
-                // TODO: Order::where('payment_intent_id', $intent->id)->update(['status' => 'paid']);
+                Order::where('payment_intent_id', $intent->id)
+                    ->where('status', '!=', 'paid')   // idempotent: Stripe retry karta hai
+                    ->update(['status' => 'paid']);
+                // TODO: user ko plan activate karo / email bhejo (queue job use karo)
                 logger()->info('Payment succeeded', ['id' => $intent->id]);
                 break;
 
             case 'payment_intent.payment_failed':
+                Order::where('payment_intent_id', $event->data->object->id)
+                    ->where('status', 'pending')
+                    ->update(['status' => 'failed']);
                 logger()->warning('Payment failed', ['id' => $event->data->object->id]);
                 break;
         }
@@ -85,23 +189,82 @@ class CheckoutController extends Controller
         return response('OK', 200);
     }
 }
-
-
-
-
+8. routes/web.php
 <?php
 
 use App\Http\Controllers\CheckoutController;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/checkout', [CheckoutController::class, 'show'])->name('checkout');
+Route::get('/checkout/success', [CheckoutController::class, 'success'])->name('checkout.success');
 Route::post('/create-payment-intent', [CheckoutController::class, 'createIntent'])->name('checkout.intent');
 Route::post('/stripe/webhook', [CheckoutController::class, 'webhook']);
+Sirf logged-in users ke liye pehli 3 routes pe ->middleware('auth') lagao. Webhook route pe kabhi nahi.
 
-// config/services.php (return array me add karo)
 
-->withMiddleware(function (Middleware $middleware): void {
-    $middleware->validateCsrfTokens(except: [
-        'stripe/webhook',
-    ]);
-})
+9. resources/views/checkout.blade.php
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
+    <title>Checkout</title>
+    <script src="https://js.stripe.com/v3/"></script>
+</head>
+<body>
+    <h1>Checkout</h1>
+
+    <ul>
+        @foreach ($items as $item)
+            <li>{{ $item['name'] }} ({{ $item['detail'] }}) — ₹{{ number_format($item['amount'] / 100, 2) }}</li>
+        @endforeach
+    </ul>
+    <p><strong>Total: ₹{{ number_format($total / 100, 2) }}</strong></p>
+
+    <form id="payment-form">
+        <div id="payment-element"></div>
+        <button id="submit" type="submit">Pay ₹{{ number_format($total / 100, 2) }}</button>
+        <div id="error-message" style="color:red"></div>
+    </form>
+
+    <script>
+        const stripe = Stripe(@json(config('services.stripe.key')));
+        const itemIds = @json(collect($items)->pluck('id'));
+        const form = document.getElementById('payment-form');
+        const btn = document.getElementById('submit');
+        const errorEl = document.getElementById('error-message');
+        let elements;
+
+        (async () => {
+            const res = await fetch(@json(route('checkout.intent')), {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content,
+                },
+                body: JSON.stringify({ items: itemIds.map(id => ({ id })) }),
+            });
+            const { clientSecret } = await res.json();
+
+            elements = stripe.elements({ clientSecret });
+            elements.create('payment').mount('#payment-element');
+        })();
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            btn.disabled = true;
+
+            const { error } = await stripe.confirmPayment({
+                elements,
+                confirmParams: { return_url: @json(route('checkout.success')) },
+            });
+
+            // Sirf error pe yahan aata hai; success pe Stripe redirect kar deta hai
+            errorEl.textContent = error.message;
+            btn.disabled = false;
+        });
+    </script>
+</body>
+</html>
