@@ -1,0 +1,107 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Stripe\Exception\SignatureVerificationException;
+use Stripe\StripeClient;
+use Stripe\Webhook;
+
+class CheckoutController extends Controller
+{
+    // Prices server pe rakho (paise me). Client ka amount kabhi trust mat karo.
+    private array $catalog = [
+        'plan-pro'  => ['name' => 'Pro plan',         'detail' => '1 month', 'amount' => 49900],
+        'addon-sup' => ['name' => 'Priority support', 'detail' => '1 month', 'amount' => 19900],
+    ];
+
+    private string $currency = 'inr';
+
+    public function show()
+    {
+        $items = collect($this->catalog)
+            ->map(fn ($item, $id) => ['id' => $id] + $item)
+            ->values()
+            ->all();
+
+        return view('checkout', [
+            'items'    => $items,
+            'total'    => array_sum(array_column($items, 'amount')),
+            'currency' => $this->currency,
+        ]);
+    }
+
+    public function createIntent(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'items'      => ['required', 'array', 'min:1'],
+            'items.*.id' => ['required', 'string', 'in:' . implode(',', array_keys($this->catalog))],
+        ]);
+
+        $amount = collect($data['items'])
+            ->sum(fn ($i) => $this->catalog[$i['id']]['amount']);
+
+        $stripe = new StripeClient(config('services.stripe.secret'));
+
+        $intent = $stripe->paymentIntents->create([
+            'amount'   => $amount,
+            'currency' => $this->currency,
+            'automatic_payment_methods' => ['enabled' => true],
+            'metadata' => [
+                'user_id' => optional($request->user())->id,
+                'items'   => collect($data['items'])->pluck('id')->implode(','),
+            ],
+        ]);
+
+        return response()->json(['clientSecret' => $intent->client_secret]);
+    }
+
+    // Order ko "paid" yahin mark karo, browser redirect pe nahi.
+    public function webhook(Request $request)
+    {
+        try {
+            $event = Webhook::constructEvent(
+                $request->getContent(),
+                $request->header('Stripe-Signature'),
+                config('services.stripe.webhook_secret')
+            );
+        } catch (\UnexpectedValueException | SignatureVerificationException $e) {
+            return response('Invalid', 400);
+        }
+
+        switch ($event->type) {
+            case 'payment_intent.succeeded':
+                $intent = $event->data->object;
+                // TODO: Order::where('payment_intent_id', $intent->id)->update(['status' => 'paid']);
+                logger()->info('Payment succeeded', ['id' => $intent->id]);
+                break;
+
+            case 'payment_intent.payment_failed':
+                logger()->warning('Payment failed', ['id' => $event->data->object->id]);
+                break;
+        }
+
+        return response('OK', 200);
+    }
+}
+
+
+
+
+<?php
+
+use App\Http\Controllers\CheckoutController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/checkout', [CheckoutController::class, 'show'])->name('checkout');
+Route::post('/create-payment-intent', [CheckoutController::class, 'createIntent'])->name('checkout.intent');
+Route::post('/stripe/webhook', [CheckoutController::class, 'webhook']);
+
+// config/services.php (return array me add karo)
+
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->validateCsrfTokens(except: [
+        'stripe/webhook',
+    ]);
+})
